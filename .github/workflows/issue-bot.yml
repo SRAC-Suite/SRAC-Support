@@ -1,0 +1,109 @@
+name: Issue bot
+on:
+  issues:
+    types: [opened, edited, reopened, labeled]
+permissions:
+  issues: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            // ===== CONFIG =====
+            const MAINTAINER = 'tanishq-jm';
+            const UID = /^[A-Za-z0-9]{28}$/;   // change if your SRAC-PRO User ID looks different
+            // ==================
+
+            const issue = context.payload.issue;
+            const base = { ...context.repo, issue_number: issue.number };
+            const names = issue.labels.map(l => l.name);
+            const say = body => github.rest.issues.createComment({ ...base, body });
+            const add = l => github.rest.issues.addLabels({ ...base, labels: [l] });
+            const drop = l => names.includes(l)
+              ? github.rest.issues.removeLabel({ ...base, name: l }) : null;
+            const close = () => github.rest.issues.update({ ...base, state: 'closed', state_reason: 'not_planned' });
+
+            // Your decisions: just add one of these labels
+            if (context.payload.action === 'labeled') {
+              const replies = {
+                'id-not-found': 'This User ID was not found. Copy it again from SRAC-PRO and **edit this issue**.',
+                'rejected': 'This request was not approved.',
+                'approved': 'Approved. Check your SRAC account.'
+              };
+              const label = context.payload.label.name;
+              if (!replies[label]) return;
+              await say(replies[label]);
+              if (label === 'approved') await github.rest.issues.update({ ...base, state: 'closed', state_reason: 'completed' });
+              else await close();
+              return;
+            }
+
+            // Assign only the maintainer
+            const others = issue.assignees.map(a => a.login).filter(a => a !== MAINTAINER);
+            if (others.length) await github.rest.issues.removeAssignees({ ...base, assignees: others });
+            await github.rest.issues.addAssignees({ ...base, assignees: [MAINTAINER] });
+
+            if (issue.user.login === MAINTAINER) return;
+            if (names.includes('approved') || names.includes('rejected')) return;
+
+            const parse = text => {
+              const out = {};
+              for (const part of (text || '').replace(/\r/g, '').split(/^### /m).slice(1)) {
+                const [head, ...rest] = part.split('\n');
+                const val = rest.join('\n').trim();
+                out[head.trim()] = val === '_No response_' ? '' : val;
+              }
+              return out;
+            };
+            const f = parse(issue.body);
+
+            const forms = {
+              'access-request': ['User ID', 'Request type', 'College name and city', 'Department', 'Designation',
+                'Approximate students per semester', 'Preferred payment method', 'Why do you need SRAC', 'College ID proof', 'Declaration'],
+              'bug': ['User ID', 'Product', 'Version or Job ID', 'What happened', 'Steps to reproduce', 'What you expected'],
+              'enhancement': ['User ID', 'Feature you want', 'Problem it solves', 'How badly do you need it']
+            };
+            const type = 'Declaration' in f ? 'access-request'
+              : 'Steps to reproduce' in f ? 'bug'
+              : 'Feature you want' in f ? 'enhancement' : null;
+
+            const errors = [];
+            if (!type) errors.push('No form used. Open a new issue and pick one of the forms.');
+            else {
+              for (const h of forms[type]) if (!f[h]) errors.push(`**${h}** is missing.`);
+              if (f['User ID'] && !UID.test(f['User ID'])) errors.push('**User ID** format is wrong. Copy and paste it from SRAC-PRO.');
+              if (type === 'access-request') {
+                if (f['Approximate students per semester'] && !/^\d{1,5}$/.test(f['Approximate students per semester']))
+                  errors.push('**Approximate students per semester** must be a number.');
+                if (f['College ID proof'] && !/https:\/\/(github\.com\/user-attachments\/|user-images\.githubusercontent\.com\/)/.test(f['College ID proof']))
+                  errors.push('**College ID proof** must be a photo uploaded into that box, not text or an outside link.');
+                if ((f['Declaration'] || '').match(/- \[x\]/gi)?.length !== 5)
+                  errors.push('All 5 **Declaration** boxes must be ticked.');
+              }
+            }
+
+            // ID marked not found: only a changed ID gets it re-checked
+            if (names.includes('id-not-found')) {
+              const before = parse(context.payload.changes?.body?.from)['User ID'];
+              if (!before || before === f['User ID']) return;
+              await drop('id-not-found');
+            }
+
+            if (errors.length) {
+              if (!names.includes('invalid-format')) {
+                await add('invalid-format');
+                await say(`❌ Closed: format check failed.\n\n- ${errors.join('\n- ')}\n\nFix it by **editing this issue**. It reopens automatically.`);
+              }
+              await close();
+              return;
+            }
+
+            await add(type);
+            await drop('invalid-format');
+            const wasBotClosed = names.includes('invalid-format') || names.includes('id-not-found');
+            if (wasBotClosed && issue.state === 'closed')
+              await github.rest.issues.update({ ...base, state: 'open' });
+            if (context.payload.action === 'opened' || wasBotClosed)
+              await say(`✅ Format check passed. Assigned to @${MAINTAINER} for review.`);
