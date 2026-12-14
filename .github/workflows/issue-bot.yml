@@ -14,6 +14,8 @@ jobs:
             // ===== CONFIG =====
             const MAINTAINER = 'tanishq-jm';
             const UID = /^[A-Za-z0-9]{28}$/;   // change if your SRAC-PRO User ID looks different
+            const MAX_PER_DAY = 3;             // issues per user in 24 hours
+            const MAX_BAD = 3;                 // unfixed bad issues before auto-block
             // ==================
 
             const issue = context.payload.issue;
@@ -25,6 +27,12 @@ jobs:
               ? github.rest.issues.removeLabel({ ...base, name: l }) : null;
             const close = () => github.rest.issues.update({ ...base, state: 'closed', state_reason: 'not_planned' });
 
+            const lock = () => github.rest.issues.lock({ ...base });
+            const unassign = () => issue.assignees.length
+              ? github.rest.issues.removeAssignees({ ...base, assignees: issue.assignees.map(a => a.login) }) : null;
+            const colors = { approved: '0e8a16', rejected: 'b60205', spam: '000000', 'off-topic': 'cccccc',
+              'id-not-found': 'd93f0b', 'needs-review': 'fbca04' };
+
             // Your decisions: just add one of these labels
             if (context.payload.action === 'labeled') {
               const replies = {
@@ -33,20 +41,41 @@ jobs:
                 'approved': 'Approved. Check your SRAC account.'
               };
               const label = context.payload.label.name;
+              if (label === 'spam' || label === 'off-topic') {
+                await unassign(); await drop('needs-review'); await close(); await lock();
+                return;
+              }
               if (!replies[label]) return;
+              await drop('needs-review');
               await say(replies[label]);
               if (label === 'approved') await github.rest.issues.update({ ...base, state: 'closed', state_reason: 'completed' });
               else await close();
               return;
             }
 
-            // Assign only the maintainer
-            const others = issue.assignees.map(a => a.login).filter(a => a !== MAINTAINER);
-            if (others.length) await github.rest.issues.removeAssignees({ ...base, assignees: others });
-            await github.rest.issues.addAssignees({ ...base, assignees: [MAINTAINER] });
-
             if (issue.user.login === MAINTAINER) return;
-            if (names.includes('approved') || names.includes('rejected')) return;
+            if (['approved', 'rejected', 'spam', 'off-topic', 'rate-limited', 'duplicate'].some(l => names.includes(l))) return;
+
+            // Create your decision labels (skips the ones that exist)
+            for (const [name, color] of Object.entries(colors))
+              await github.rest.issues.createLabel({ ...context.repo, name, color }).catch(() => {});
+
+            // Spam control
+            const { data: mine } = await github.rest.issues.listForRepo(
+              { ...context.repo, creator: issue.user.login, state: 'all', per_page: 100 });
+            const past = mine.filter(i => i.number !== issue.number && !i.pull_request);
+            const has = (i, l) => i.labels.some(x => x.name === l);
+            const shut = async label => { await add(label); await unassign(); await close(); await lock(); };
+
+            if (past.some(i => has(i, 'spam')) || past.filter(i => has(i, 'invalid-format')).length >= MAX_BAD)
+              return shut('spam');
+            if (context.payload.action === 'opened') {
+              const today = past.filter(i => Date.now() - new Date(i.created_at) < 864e5).length;
+              if (today >= MAX_PER_DAY) {
+                await say('Too many requests in 24 hours. This one is closed.');
+                return shut('rate-limited');
+              }
+            }
 
             const parse = text => {
               const out = {};
@@ -92,6 +121,8 @@ jobs:
             }
 
             if (errors.length) {
+              await unassign();
+              await drop('needs-review');
               if (!names.includes('invalid-format')) {
                 await add('invalid-format');
                 await say(`❌ Closed: format check failed.\n\n- ${errors.join('\n- ')}\n\nFix it by **editing this issue**. It reopens automatically.`);
@@ -100,7 +131,27 @@ jobs:
               return;
             }
 
-            await add(type);
+            // One open request per type per user
+            const twin = past.find(i => i.state === 'open' && has(i, type));
+            if (twin && type !== 'bug' && type !== 'enhancement') {
+              await say(`You already have an open request: #${twin.number}. Edit that one.`);
+              return shut('duplicate');
+            }
+
+            // Automatic labels
+            const auto = [type, 'needs-review'];
+            const product = { 'SRAC Web': 'web', 'SRAC PRO': 'pro', 'Desktop app (.exe)': 'desktop' }[f['Product']];
+            if (product) auto.push(`product: ${product}`);
+            if (f['Request type'] === 'New account approval') auto.push('new-account');
+            if (f['Request type'] === 'Points top-up') auto.push('top-up');
+            if (f['How badly do you need it'] === 'Blocking my work') auto.push('priority: high');
+            await github.rest.issues.addLabels({ ...base, labels: auto });
+
+            // Assign only the maintainer, and only for valid requests
+            const others = issue.assignees.map(a => a.login).filter(a => a !== MAINTAINER);
+            if (others.length) await github.rest.issues.removeAssignees({ ...base, assignees: others });
+            await github.rest.issues.addAssignees({ ...base, assignees: [MAINTAINER] });
+
             await drop('invalid-format');
             const wasBotClosed = names.includes('invalid-format') || names.includes('id-not-found');
             if (wasBotClosed && issue.state === 'closed')
