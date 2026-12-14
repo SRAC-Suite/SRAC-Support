@@ -1,0 +1,75 @@
+name: Access Request
+description: Request approval or a points top-up (faculty only)
+title: "[ACCESS] "
+labels: ["access-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **SRAC is not open source and not free to use.**
+        ⚠️ This issue is PUBLIC, including your ID photo. Cover your ID number, phone, address and date of birth before uploading. Do not post payment details.
+  - type: input
+    id: uid
+    attributes:
+      label: User ID
+      description: Copy and paste it exactly as shown in SRAC-PRO
+    validations: { required: true }
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Request type
+      options: [New account approval, Points top-up]
+    validations: { required: true }
+  - type: input
+    id: college
+    attributes: { label: College name and city }
+    validations: { required: true }
+  - type: input
+    id: dept
+    attributes: { label: Department }
+    validations: { required: true }
+  - type: dropdown
+    id: designation
+    attributes:
+      label: Designation
+      options: [Assistant Professor, Associate Professor, Professor, HOD, Principal, Other staff]
+    validations: { required: true }
+  - type: input
+    id: students
+    attributes:
+      label: Approximate students per semester
+      description: Number only, e.g. 240
+    validations: { required: true }
+  - type: dropdown
+    id: payment
+    attributes:
+      label: Preferred payment method
+      description: There is no online payment page. This is arranged directly after review.
+      options: [UPI, Bank transfer, College purchase order or invoice, Need to discuss]
+    validations: { required: true }
+  - type: textarea
+    id: why
+    attributes:
+      label: Why do you need SRAC
+    validations: { required: true }
+  - type: textarea
+    id: proof
+    attributes:
+      label: College ID proof
+      description: Click in this box, then drag and drop or paste a photo of your faculty ID card. Name, college and designation must be readable.
+    validations: { required: true }
+  - type: checkboxes
+    id: declaration
+    attributes:
+      label: Declaration
+      options:
+        - label: I am faculty or authorised staff of the college named above.
+          required: true
+        - label: I have uploaded my own college ID photo and I know it is publicly visible.
+          required: true
+        - label: I understand SRAC is commercial software, not open source and not free.
+          required: true
+        - label: I will not share my account, or copy, resell or reverse engineer SRAC.
+          required: true
+        - label: The details above are true. I accept that false details can get my account blocked.
+          required: true
