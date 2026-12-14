@@ -1,7 +1,7 @@
 # SRAC Support
 
 > [!IMPORTANT]
-> **SRAC is NOT open source and NOT free to use.** It is commercial software. </br>
+> **SRAC is NOT open source and NOT free to use.** It is commercial software. <br>
 > This repository is **only for support**. No shenanigans. Spam and off-format requests are closed.
 
 ## Before you open a request
@@ -50,4 +50,4 @@ There is no online payment page. Payment is arranged directly with the developer
 Each student processed costs 1 point. Wrong input still costs points.
 Approval is at the developer's discretion, he may or may not grant you software access and any account violating T&C will be blocked.
 
-> Visit SRAC T&C page for more infomartion 
+> Visit SRAC T&C page for more information 
