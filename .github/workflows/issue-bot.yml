@@ -2,6 +2,9 @@ name: Issue bot
 on:
   issues:
     types: [opened, edited, reopened, labeled]
+  schedule:
+    - cron: '17 */3 * * *'     # retry pending checks
+  workflow_dispatch:           # the "Run workflow" button
 permissions:
   issues: write
 jobs:
@@ -9,14 +12,80 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/github-script@v7
+        env:
+          CHECK: ${{ secrets.SRAC_CHECK }}
         with:
           script: |
             // ===== CONFIG =====
-            const MAINTAINER = 'tanishq-jm';
-            const UID = /^[A-Za-z0-9]{28}$/;   // change if your SRAC-PRO User ID looks different
+            const MAINTAINER = 'Tanishq-JM';
+            const UID = /^\d{15,30}$/;            // account ID
             const MAX_PER_DAY = 3;             // issues per user in 24 hours
-            const MAX_BAD = 3;                 // unfixed bad issues before auto-block
+            const MAX_BAD = 2;                 // unfixed bad issues before auto-block
             // ==================
+
+            const parse = text => {
+              const out = {};
+              for (const part of (text || '').replace(/\r/g, '').split(/^### /m).slice(1)) {
+                const [head, ...rest] = part.split('\n');
+                const val = rest.join('\n').trim();
+                out[head.trim()] = val === '_No response_' ? '' : val;
+              }
+              return out;
+            };
+            // '1' found, '0' not found, null = could not check. Never logs anything.
+            const verify = async id => {
+              try {
+                const c = JSON.parse(Buffer.from(process.env.CHECK, 'base64').toString());
+                const r = await fetch(c.u, { method: 'POST', headers: c.h,
+                  body: c.b.replace('__ID__', id), signal: AbortSignal.timeout(20000) });
+                const text = (await r.text()).trim();
+                return r.status === 200 && (text === '1' || text === '0') ? text : null;
+              } catch { return null; }
+            };
+
+            const settle = async (item, result) => {
+              const at = { ...context.repo, issue_number: item.number };
+              const tags = item.labels.map(l => l.name);
+              const off = async l => { if (tags.includes(l)) await github.rest.issues.removeLabel({ ...at, name: l }); };
+              const tag = l => github.rest.issues.addLabels({ ...at, labels: [l] });
+              const note = body => github.rest.issues.createComment({ ...at, body });
+              const free = async () => { if (item.assignees.length)
+                await github.rest.issues.removeAssignees({ ...at, assignees: item.assignees.map(a => a.login) }); };
+
+              if (result === '1') {
+                await off('server-offline-pending');
+                await tag('verified-id');
+                await tag('needs-review');
+                await github.rest.issues.addAssignees({ ...at, assignees: [MAINTAINER] });
+                await note(`✅ Check passed. Assigned to @${MAINTAINER}, who will reply when available.`);
+              } else if (result === '0') {
+                await off('server-offline-pending'); await off('verified-id'); await off('needs-review');
+                await free();
+                await tag('id-not-found');
+                await note('❌ This ID was not found. Check it and **edit this issue**.');
+                await github.rest.issues.update({ ...at, state: 'closed', state_reason: 'not_planned' });
+              } else {
+                await off('verified-id'); await off('needs-review');
+                await free();
+                if (!tags.includes('server-offline-pending')) {
+                  await tag('server-offline-pending');
+                  await note('Verification is pending. It will be retried automatically.');
+                }
+              }
+            };
+
+            // Timer or button: retry everything still pending
+            if (context.eventName !== 'issues') {
+              const pending = await github.paginate(github.rest.issues.listForRepo,
+                { ...context.repo, state: 'open', labels: 'server-offline-pending' });
+              for (const item of pending) {
+                const id = parse(item.body)['User ID'];
+                if (!UID.test(id || '')) continue;
+                const result = await verify(id);
+                if (result !== null) await settle(item, result);
+              }
+              return;
+            }
 
             const issue = context.payload.issue;
             const base = { ...context.repo, issue_number: issue.number };
@@ -31,7 +100,8 @@ jobs:
             const unassign = () => issue.assignees.length
               ? github.rest.issues.removeAssignees({ ...base, assignees: issue.assignees.map(a => a.login) }) : null;
             const colors = { approved: '0e8a16', rejected: 'b60205', spam: '000000', 'off-topic': 'cccccc',
-              'id-not-found': 'd93f0b', 'needs-review': 'fbca04' };
+              'id-not-found': 'd93f0b', 'needs-review': 'fbca04',
+              'verified-id': '0e8a16', 'server-offline-pending': 'bfd4f2' };
 
             // Your decisions: just add one of these labels
             if (context.payload.action === 'labeled') {
@@ -47,6 +117,7 @@ jobs:
               }
               if (!replies[label]) return;
               await drop('needs-review');
+              await drop('server-offline-pending');
               await say(replies[label]);
               if (label === 'approved') await github.rest.issues.update({ ...base, state: 'closed', state_reason: 'completed' });
               else await close();
@@ -67,7 +138,7 @@ jobs:
             const has = (i, l) => i.labels.some(x => x.name === l);
             const shut = async label => { await add(label); await unassign(); await close(); await lock(); };
 
-            if (past.some(i => has(i, 'spam')) || past.filter(i => has(i, 'invalid-format')).length >= MAX_BAD)
+            if (past.some(i => has(i, 'spam')) || past.filter(i => has(i, 'invalid-format') || has(i, 'id-not-found')).length >= MAX_BAD)
               return shut('spam');
             if (context.payload.action === 'opened') {
               const today = past.filter(i => Date.now() - new Date(i.created_at) < 864e5).length;
@@ -77,21 +148,12 @@ jobs:
               }
             }
 
-            const parse = text => {
-              const out = {};
-              for (const part of (text || '').replace(/\r/g, '').split(/^### /m).slice(1)) {
-                const [head, ...rest] = part.split('\n');
-                const val = rest.join('\n').trim();
-                out[head.trim()] = val === '_No response_' ? '' : val;
-              }
-              return out;
-            };
             const f = parse(issue.body);
 
             const forms = {
               'access-request': ['User ID', 'Request type', 'College name and city', 'Department', 'Designation',
                 'Approximate students per semester', 'Preferred payment method', 'Why do you need SRAC', 'College ID proof', 'Declaration'],
-              'bug': ['User ID', 'Product', 'Version or Job ID', 'What happened', 'Steps to reproduce', 'What you expected'],
+              'bug': ['User ID', 'Version or Job ID', 'What happened', 'Steps to reproduce', 'What you expected'],
               'enhancement': ['User ID', 'Feature you want', 'Problem it solves', 'How badly do you need it']
             };
             const type = 'Declaration' in f ? 'access-request'
@@ -139,22 +201,22 @@ jobs:
             }
 
             // Automatic labels
-            const auto = [type, 'needs-review'];
-            const product = { 'SRAC Web': 'web', 'SRAC PRO': 'pro', 'Desktop app (.exe)': 'desktop' }[f['Product']];
-            if (product) auto.push(`product: ${product}`);
+            const auto = [type];
             if (f['Request type'] === 'New account approval') auto.push('new-account');
             if (f['Request type'] === 'Points top-up') auto.push('top-up');
             if (f['How badly do you need it'] === 'Blocking my work') auto.push('priority: high');
             await github.rest.issues.addLabels({ ...base, labels: auto });
 
-            // Assign only the maintainer, and only for valid requests
-            const others = issue.assignees.map(a => a.login).filter(a => a !== MAINTAINER);
-            if (others.length) await github.rest.issues.removeAssignees({ ...base, assignees: others });
-            await github.rest.issues.addAssignees({ ...base, assignees: [MAINTAINER] });
-
             await drop('invalid-format');
             const wasBotClosed = names.includes('invalid-format') || names.includes('id-not-found');
             if (wasBotClosed && issue.state === 'closed')
               await github.rest.issues.update({ ...base, state: 'open' });
-            if (context.payload.action === 'opened' || wasBotClosed)
-              await say(`✅ Format check passed. Assigned to @${MAINTAINER} for review.`);
+
+            // Already verified and the ID is unchanged: don't ask the server again
+            if (names.includes('verified-id')) {
+              const old = context.payload.changes?.body?.from;
+              if (!old || parse(old)['User ID'] === f['User ID']) return;
+            }
+
+            const fresh = names.filter(n => !['invalid-format', 'id-not-found'].includes(n));
+            await settle({ ...issue, labels: fresh.map(name => ({ name })) }, await verify(f['User ID']));
